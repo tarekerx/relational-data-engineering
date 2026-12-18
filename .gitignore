@@ -1,0 +1,38 @@
+# Secrets — never commit
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Downloaded / generated local data
+data/
+silver_local/
+output_parquet/
+tmp/
+*.log
+
+# Editor (keep shared workspace settings)
+.vscode/*
+!.vscode/settings.json
+
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+kaggle.json
+.kaggle/
+.venv/
+venv/
+.vscode/
+.idea/
+data/
+silver_local/
+output_parquet/
+minio_data/
+*.parquet
