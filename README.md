@@ -1,235 +1,176 @@
 # Relational Data Engineering
 
-A learning project built around a small medallion pipeline: raw CSV files land in a local MinIO Bronze bucket, then Python and Polars clean them into Parquet objects in Silver.
+This is my hands-on data engineering project built around a social-network dataset and a medallion pipeline (Bronze → Silver → Gold). Everything runs locally on my Windows machine using Docker, MinIO, Python, and Polars, and ends up in Power BI.
 
-I am using this project to understand the practical decisions behind data engineering: where files go, how object keys are designed, which cleaning rules belong to each table, and how raw data can remain available for replay.
+I'm building this to learn how data engineering actually works when you touch it yourself — where raw files should live, how to name object keys so you don't overwrite yesterday's load, which cleaning rules make sense for each table, and what to do when the source data doesn't cooperate with textbook design.
 
-The Bronze and initial Silver paths are implemented. Gold business models and the dashboard are still ahead. This is a work in progress, not a production-ready platform.
+It works end to end right now, but it is still a learning project, not a production platform. I keep notes on what breaks and what I learn in [`journey.md`](./journey.md) and [`learned.md`](./learned.md).
 
-## Dataset
+## The data
 
-The project uses [Relational Data Engineering](https://www.kaggle.com/datasets/iqbalrony/relational-data-engineering) by Iqbal Rony on Kaggle.
-
-The dataset contains four social-network tables:
+The dataset is [Relational Data Engineering](https://www.kaggle.com/datasets/iqbalrony/relational-data-engineering) by Iqbal Rony on Kaggle. It simulates a small social network with four tables:
 
 - `user_table`
 - `friends_table`
 - `posts_table`
 - `reactions_table`
 
-Downloaded data is stored locally under `data/` and is ignored by Git.
+Downloaded CSVs sit locally in `data/` and are ignored by Git.
 
-## Pipeline
+## How the pipeline flows
 
 ```text
 Kaggle dataset
       |
       v
-Local CSV files in data/
+Local CSVs in data/
       |
       v
-MinIO Bronze bucket
-Raw objects under csv/{table_name}/{date}
+MinIO Bronze bucket (raw CSVs — never deleted by downstream jobs)
+csv/{table_name}/{date}
       |
       v
-Python + Polars
-Download, convert, clean, and deduplicate
+Python + Polars (clean, normalize, deduplicate, convert to Parquet)
       |
       v
-MinIO Silver bucket
-Parquet objects under parquet/{table_name}/{date}
+MinIO Silver bucket (clean Parquet)
+parquet/{table_name}/{date}
       |
       v
-Gold business models and dashboard (planned)
+Gold layer — fact & dimension tables (Parquet in MinIO + local DuckDB)
+      |
+      v
+Power BI dashboard (reads Gold Parquet straight from MinIO)
 ```
 
-The Silver pipeline reads Bronze but never deletes Bronze objects. Temporary local files can be removed after a successful Silver upload.
+Silver only reads from Bronze — it never deletes the raw files, so I can always replay a transformation. Gold builds four analytics-ready tables from the latest Silver files: `dim_users`, `dim_friends`, `fact_posts`, and `fact_reactions`.
 
-## What is implemented
+### One messy problem I ran into in Gold
 
-- Local MinIO through Docker Compose
-- Creation of the `bronze`, `silver`, and `gold` buckets
-- Dataset download through `kagglehub`
-- Raw file uploads to Bronze
-- CSV-to-Parquet conversion with Polars
-- Shared cleaning for column names, strings, nulls, and duplicates
-- Initial table-specific cleaning for users, posts, and reactions
-- Parquet uploads to Silver
-- Guards that skip missing inputs and empty cleaning results
+The `user_table` has no user ID column, which makes joining facts to a user dimension painful. I generated surrogate keys based on the unique rows in `user_table` and dropped records that couldn't be matched cleanly. It's not a perfect long-term design, and I know that — but it let me keep building and understand the tradeoff instead of getting stuck chasing a textbook-perfect schema. I wrote more about that day in `journey.md`.
 
-The cleaning rules for friends, posts, and reactions are still being refined.
+## What's working today
 
-## Requirements
+- Local MinIO via Docker Compose, with `bronze`, `silver`, and `gold` buckets
+- Automated Kaggle download via `kagglehub`
+- Bronze ingestion with optional timestamps to avoid same-day overwrites
+- Bronze-to-Silver cleaning and Parquet conversion in Polars:
+  - shared cleanup for column names, whitespace, nulls, and duplicates
+  - Unix-timestamp-to-date conversions for user subscriptions, posts, and reactions
+  - guards against missing inputs or empty outputs
+- Gold fact/dimension modeling (`gold.py`) with basic validation, saved locally in `gold_local/` and uploaded to MinIO Gold
+- Local DuckDB file (`orbit_workbench.duckdb`) for quick SQL checks on the data
+- Power BI loading Gold Parquet directly from MinIO using a Python script (setup in [`power_bi.md`](./power_bi.md))
 
-- Windows with PowerShell for the commands below
-- Python 3.11 or newer recommended
-- Docker Desktop with Docker Compose
-- A Kaggle account and API token
+Still refining: friends/posts/reactions cleaning rules, proper grain decisions, and the Power BI dashboard visuals.
 
 ## Setup
 
-Clone the repository and open its root directory:
+Commands below are for **Windows PowerShell**, run from the repo root.
+
+You need Python 3.11+, Docker Desktop (with Compose running), and a Kaggle API token.
 
 ```powershell
 git clone https://github.com/tarekerx/relational-data-engineering.git
 Set-Location relational-data-engineering
-```
 
-Create and activate a virtual environment:
-
-```powershell
 py -m venv .venv
 Set-ExecutionPolicy -Scope Process Bypass
 .\.venv\Scripts\Activate.ps1
-```
 
-Install the Python dependencies:
-
-```powershell
 python -m pip install --upgrade pip
-python -m pip install kagglehub minio polars python-dotenv
+python -m pip install kagglehub minio polars python-dotenv duckdb
 ```
 
-Create your local environment file:
+Create your `.env` from the example and add your own values (never commit `.env`):
 
 ```powershell
 Copy-Item .env.example .env
 notepad .env
 ```
 
-Fill in your own values:
-
 ```dotenv
 MINIO_ROOT_USER=your_minio_user
 MINIO_ROOT_PASSWORD=your_minio_password
 KAGGLE_API_TOKEN=your_kaggle_api_token
-```
 
-Optional MinIO settings:
-
-```dotenv
+# Optional — defaults work for local Docker
 MINIO_ENDPOINT=127.0.0.1:9000
 MINIO_SECURE=false
 ```
 
-Never commit `.env` or your real Kaggle credentials.
-
-## Run the pipeline
-
-Run every command from the repository root.
-
-Start MinIO:
+## Running it step by step
 
 ```powershell
+# 1. Start MinIO (API on :9000, web console on :9001)
 docker compose up -d
-```
 
-The MinIO API is available at `http://127.0.0.1:9000`, and the console is at `http://127.0.0.1:9001`.
-
-Create the buckets:
-
-```powershell
+# 2. Create the buckets
 python minio_configrations.py
-```
 
-Download and copy the Kaggle dataset into `data/`:
-
-```powershell
+# 3. Download the Kaggle dataset into data/
 python kaggle_load_data.py
-```
 
-Upload the source files to Bronze:
-
-```powershell
+# 4. Upload raw CSVs to Bronze
 python bronze.py
-```
 
-Run the Bronze-to-Silver pipeline:
-
-```powershell
+# 5. Clean and convert Bronze -&gt; Silver Parquet
 python bronze_to_silver.py
+
+# 6. Build and upload the Gold fact/dimension tables
+python gold.py
 ```
 
-To reduce object-key collisions during repeated Bronze ingestion runs, include a timestamp:
+Re-running Bronze on the same day can reuse the same date-based key. To keep separate loads distinct during testing:
 
 ```powershell
 python -c "from bronze import upload_to_bronze; upload_to_bronze(include_time=True)"
 ```
 
-Stop MinIO when you are finished:
+When you're done, stop MinIO with `docker compose down`. The named volume keeps your data between restarts — only run `docker compose down -v` if you actually want to wipe it.
 
-```powershell
-docker compose down
-```
+For connecting Power BI to the Gold bucket, follow [`power_bi.md`](./power_bi.md). Short version: Power BI runs a Python script (`boto3` + `pandas` + `pyarrow`) that reads the Parquet files under `gold/parquet/&lt;table_name&gt;/` using credentials from a local `.env` file.
 
-The named Docker volume keeps MinIO data between restarts. Do not use `docker compose down -v` unless you intend to delete that local volume.
+## Object layout & dates
 
-## Object layout
+- Bronze keys: `csv/user_table/2026-12-18`
+- Silver keys: `parquet/user_table/2026-12-18`
+- Gold keys: `parquet/dim_users/&lt;file&gt;.parquet` (inside the `gold` bucket)
 
-A Bronze object key looks like:
-
-```text
-csv/user_table/2026-12-18
-```
-
-A Silver object key looks like:
-
-```text
-parquet/user_table/2026-12-18
-```
-
-The Silver object contains Parquet data even though the key does not end in `.parquet`.
-
-Dates and timestamps are generated in the `Asia/Riyadh` timezone. Bronze and Silver dates represent when their respective jobs run, so they can differ.
-
-## Current cleaning behavior
-
-Shared cleaning can normalize column names, trim strings, drop nulls, and remove duplicates. Deduplication is applied again after files are combined so matching rows from different files do not survive separately.
-
-Current table behavior includes:
-
-- Users: string normalization, deduplication by `surname` and `name`, and conversion of `subscription date` from Unix seconds to a date.
-- Friends: common cleaning and exact-row deduplication.
-- Posts: common cleaning, exact-row deduplication, and conversion of `post date` from Unix seconds to a date.
-- Reactions: common cleaning, exact-row deduplication, and conversion of `reaction date` from Unix seconds to a date.
-
-These rules are part of the learning process and have not all been finalized.
+Silver objects are real Parquet files even without the `.parquet` extension in the key. All dates and timestamps use the `Asia/Riyadh` timezone, and Bronze/Silver dates reflect when each job ran — so they can differ if you run them on different days.
 
 ## Project files
 
-| File | Purpose |
+| File | What it does |
 | --- | --- |
-| `docker-compose.yml` | Runs local MinIO and configures its persistent volume. |
-| `minio_configrations.py` | Loads settings, creates the MinIO client, and creates buckets. |
-| `kaggle_load_data.py` | Downloads the Kaggle dataset and copies it into `data/`. |
-| `bronze.py` | Uploads local source files into Bronze. |
-| `bronze_to_silver.py` | Converts, cleans, concatenates, and uploads Silver Parquet objects. |
-| `check_silver.py` | Contains an experimental Polars query for inspecting user dates. |
-| `test.py` | A scratch script for trying user-table transformations. |
-| `learned.md` | Personal notes on medallion architecture, object storage, partitioning, and file formats. |
-| `.env.example` | Documents required environment variables without real credentials. |
+| `docker-compose.yml` | Runs local MinIO with a persistent volume |
+| `minio_configrations.py` | Loads `.env`, creates the MinIO client and buckets (yes, the filename typo is staying for now) |
+| `kaggle_load_data.py` | Downloads the dataset from Kaggle into `data/` |
+| `bronze.py` | Uploads local CSVs to the Bronze bucket |
+| `bronze_to_silver.py` | Cleans, deduplicates, and uploads Silver Parquet |
+| `gold.py` | Builds `dim_users`, `dim_friends`, `fact_posts`, `fact_reactions` and uploads them to Gold |
+| `query_silver.py` | Helper for querying/inspecting Silver tables |
+| `check_silver.py` / `test.py` | Scratch scripts I use to test Polars logic — not a real test suite |
+| `power_bi.md` | Step-by-step guide to loading Gold into Power BI Desktop via Python |
+| `orbit_workbench.duckdb` | Local DuckDB database for ad-hoc SQL queries |
+| `journey.md` | Daily log of what I built, what broke, and what I learned |
+| `learned.md` | Longer concept notes on medallion architecture, object storage, and file formats |
+| `.env.example` | Template for environment variables |
 
-`test.py` and `check_silver.py` are experiments, not an automated test suite.
+## Honest limitations (what I still want to fix)
 
-## Known limitations
-
-- Every run currently lists and processes all objects under each table's Bronze prefix. A processed-object manifest or watermark has not been added yet.
-- The default Bronze key contains only the date. Uploading the same table again on the same day can reuse and overwrite that key, which conflicts with the goal of append-only Bronze ingestion. Use `include_time=True` when testing repeated loads.
-- Silver keys also default to the current date. A same-day rerun for a table can overwrite its Silver object.
-- Cleaning rules and table grain still need review.
-- There is no automated test suite, retry framework, or failure manifest.
-- Gold models and the business dashboard have not been implemented.
-- Python dependencies are listed in this README but are not pinned in a `requirements.txt` file yet.
+- **Reprocessing:** Bronze-to-Silver currently lists and processes everything under a table's prefix instead of tracking processed objects by key/ETag.
+- **Overwrites:** Default Bronze and Silver keys only include the date, so same-day reruns can overwrite earlier objects.
+- **IDs & grain:** User surrogate keys in Gold are a workaround for missing source IDs, and cleaning rules still need tightening.
+- **Engineering basics:** No pinned `requirements.txt`, no automated tests, no retry logic or dead-letter/failure handling yet.
 
 ## Next steps
 
-- Track processed Bronze objects using their keys and ETags.
-- Make Bronze ingestion append-only and define Silver rerun behavior.
-- Finalize table-specific cleaning rules and expected schemas.
-- Add data-quality checks, reject handling, and automated tests.
-- Pin project dependencies.
-- Build Gold business aggregates and connect a dashboard.
+1. Track processed Bronze objects with keys/ETags so reruns only process new data.
+2. Make Bronze truly append-only and decide how Silver handles reruns.
+3. Pin dependencies in `requirements.txt` and write real unit tests with data-quality checks.
+4. Finish polishing the Power BI dashboard and document the final KPIs with screenshots here.
 
-## Learning notes
+---
 
-The repository also includes `learned.md`, where I record concepts and open questions as I work through them. Some notes describe the target architecture rather than behavior that is already implemented in the code.
+*Personal learning project — feedback and suggestions are welcome.*
